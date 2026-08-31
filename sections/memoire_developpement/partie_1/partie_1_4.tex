@@ -1,8 +1,8 @@
-\subsection{L’OS et le Réseau : Les obstacles à la distribution}
+\subsection{L’OS et le Réseau : Les obstacles exogènes à la performance}
 
 Au-delà de l'optimisation algorithmique, l'obtention d'une latence faible et déterministe se heurte à un obstacle externe : l'imprévisibilité du système d'exploitation. En effet, l'ordonnanceur peut suspendre arbitrairement les \textit{threads} critiques du \textit{matching engine} au profit de tâches système. Ces changements de contexte (\textit{context switches}) imposent un cycle coûteux : la mise en pause de l'unité d'exécution, l'éviction des données courantes du cache au profit de celles du nouveau processus, puis, lors de la reprise, le rechargement nécessaire des caches CPU. Ce mécanisme de "va-et-vient" détruit la localité des données et accroît considérablement la gigue (\textit{jitter}) du programme.
 
-Parallèlement au logiciel, le matériel intervient via les requêtes d'interruption (\textit{Interrupt ReQuests} ou \textit{IRQs}). Ces signaux forcent le processeur à suspendre instantanément le flux applicatif pour traiter des événements asynchrones, tels que l'arrivée de paquets réseau ou des accès disque, générant des pics de latence imprévisibles. La recherche d'une performance de l'ordre de la nanoseconde exige donc une stratégie d'isolation totale, visant à soustraire le moteur de trading à l'influence de l'ordonnanceur et des bruits système.
+Parallèlement au logiciel, le matériel intervient via les requêtes d'interruption (\textit{Interrupt ReQuests} ou \textit{IRQs}). Ces signaux forcent le processeur à suspendre instantanément le flux applicatif pour traiter des événements asynchrones, tels que l'arrivée de paquets réseau ou des accès disque, générant des pics de latence imprévisibles. La recherche d'une performance de l'ordre de dizaines de microsecondes exige donc une stratégie d'isolation totale, visant à soustraire le moteur de trading à l'influence de l'ordonnanceur et des bruits système.
 
 %Références:
 %\begin{itemize}
@@ -32,7 +32,7 @@ L'option \texttt{-XX:+UseNUMA} complète ce dispositif en optimisant l'allocatio
 
 \paragraph{Les limites de la pile réseau standard}
 
-Dans les systèmes de trading à haute fréquence, la traversée de la pile réseau représente la partie prépondérante de la latence de bout en bout, dépassant souvent le temps d'exécution de la logique métier. Comme l'illustre le tableau \ref{tab:serialization_latencies}, le délai de transmission pour un paquet standard passe de 120 000 ns en 100Base-T à seulement 1 200 ns en 10GBase-T. À ce niveau de performance, le coût logiciel devient prohibitif : la pile réseau standard du noyau Linux impose une latence de traversée de l'ordre de plusieurs microsecondes. Dès lors, pour un message de 256 octets, le temps passé par le CPU à copier les données entre les domaines mémoire (du \textit{Ring Buffer} de la NIC vers le \textit{Kernel Buffer}, puis vers le \textit{User Space}) excède mathématiquement le temps de traitement d'un ordre de bourse, souvent inférieur à 500 ns. 
+Dans les systèmes de trading à haute fréquence, la traversée de la pile réseau représente la partie prépondérante de la latence de bout en bout, dépassant souvent le temps d'exécution de la logique métier. Comme l'illustre le tableau \ref{tab:serialization_latencies}, le délai de transmission pour un paquet standard passe de 120 000 ns en 100Base-T à seulement 1 200 ns en 10GBase-T. À ce niveau de performance, la latence imposée devient prohibitive : la pile réseau standard du noyau Linux impose une latence de traversée de l'ordre de plusieurs microsecondes. Dès lors, pour un message de 256 octets, le temps passé par le CPU à copier les données entre les domaines mémoire (du \textit{Ring Buffer} de la NIC vers le \textit{Kernel Buffer}, puis vers le \textit{User Space}) excède significativement le temps de traitement d'un ordre de bourse. 
 
 \begin{table}[h!]
 \centering
@@ -49,7 +49,7 @@ Dans les systèmes de trading à haute fréquence, la traversée de la pile rés
 \label{tab:serialization_latencies}
 \end{table}
 
-Le transit d'un paquet du fil vers l'application subit une cascade d'indirections. À la réception, la carte réseau (NIC) génère une interruption matérielle (IRQ), forçant le processeur à suspendre le \textit{thread} applicatif pour exécuter le gestionnaire d'interruption du noyau. Ce mécanisme induit un double coût :
+Le transit d'un paquet vers l'application subit une cascade d'indirections. À la réception, la carte réseau (NIC) génère une interruption matérielle (IRQ), forçant le processeur à suspendre le \textit{thread} applicatif pour exécuter le gestionnaire d'interruption du noyau. Ce mécanisme induit un double coût :
 
 \begin{itemize}
     \item \textit{Cache Pollution} : le changement de contexte vers le mode noyau évince les lignes de cache dédiées à la logique métier, provoquant un besoin de les recharger à chaque retour au \textit{thread} métier
@@ -71,20 +71,20 @@ Le transit d'un paquet du fil vers l'application subit une cascade d'indirection
 \end{figure}
 
 \paragraph{La révolution du Kernel Bypass et le modèle Zero-Copy :}
-Le \textit{Kernel Bypass} (via DPDK ou des piles propriétaires comme Solarflare Onload) court-circuite intégralement la couche logicielle de l'OS. La carte réseau écrit les données directement dans une zone mémoire partagée, accessible par l'application en mode utilisateur. L'impact de cette approche est triple :
+Le \textit{Kernel Bypass} (via DPDK ou des piles propriétaires comme Solarflare Onload) outrepasse la couche logicielle de l'OS. La carte réseau écrit les données directement dans une zone mémoire partagée, accessible par l'application en mode utilisateur. L'impact de cette approche est triple :
 
 \begin{itemize}
     \item Le thread dédié au réseau est épinglé sur un cœur CPU isolé et scrute en permanence les descripteurs de réception de la NIC. On limite ainsi les interruptions et les changements de contexte.
     
     \item L'application gère elle-même les couches de transport (ex: pile TCP/UDP en espace utilisateur), ce qui permet de pré-allouer des buffers et d'éviter toute allocation dynamique sur le chemin critique.
     
-    \item En alignant ces buffers sur les frontières des lignes de cache (64 octets), le \textit{matching engine} peut consommer le message dès sa réception sans aucun cycle d'horloge gâché par une copie intermédiaire.
+    \item En alignant ces buffers sur les frontières des lignes de cache (64 octets), le \textit{matching engine} peut consommer le message dès sa réception sans aucun cycle d'horloge utilisé pour une copie intermédiaire.
 \end{itemize}
 
 Cette approche transforme l'interface I/O réseau en un simple accès mémoire, réduisant la gigue logicielle.
 
 \subsubsection{Optimisation des messages: Simple Binary Encoding (SBE)}
-Le passage d'un protocole textuel (FIX, JSON) ou binaire à structure variable (Google Protocol Buffers) vers SBE répond à une exigence de déterminisme à la nanoseconde.
+Le passage d'un protocole textuel (FIX, JSON) ou binaire à structure variable (Google Protocol Buffers) vers SBE répond à une exigence de déterminisme importante.
 
 \begin{itemize}
     \item \textbf{Élimination du coût de parsing et de l'allocation :} 
