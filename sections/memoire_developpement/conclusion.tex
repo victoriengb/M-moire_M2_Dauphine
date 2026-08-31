@@ -4,5 +4,109 @@
 \addcontentsline{toc}{section}{Conclusion Générale et Perspectives} % Ajout manuel au sommaire
 \markboth{Conclusion Générale et Perspectives}{Conclusion Générale et Perspectives} % Pour que le titre apparaisse en haut des pages suivantes
 
-% Ton texte ici...
+\subsection{Bilan de latence}
 
+L'exigence porte sur une latence \textbf{de bout en bout}, mesurée au
+percentile~99,995, de l'ordre de la cinquantaine de microsecondes, avec un
+maximum inférieur à la milliseconde. Les mesures disponibles à ce stade ne
+couvrent que des composantes prises isolément :
+
+\begin{itemize}
+\item Le transport \textit{RingBuffer} seul (Jalon~1), consolidé sur cinq
+exécutions indépendantes, affiche un \texttt{P99.995} médian de
+\SI{140.5}{\micro\second} à \SI{100000}{msg\per\second},
+\SI{143.0}{\micro\second} à \SI{500000}{msg\per\second}, et
+\SI{223.1}{\micro\second} à \SI{1000000}{msg\per\second}.
+\item Le transport couplé à \texttt{MatchingEngineSoA} (Jalon~2), consolidé
+sur cinq exécutions indépendantes (cf.~tableau~\ref{tab:comparaison-ringbuffer-soa}),
+affiche un \texttt{P99.995} médian plus élevé aux trois cadences~:
+\SI{319.7}{\micro\second} à \SI{100000}{msg\per\second} (facteur~$\times 2,3$
+par rapport au \textit{RingBuffer} seul), \SI{515.8}{\micro\second} à
+\SI{500000}{msg\per\second} (facteur~$\times 3,6$), et
+\SI{234.8}{\micro\second} à \SI{1000000}{msg\per\second} (écart resserré à
+$+5,2\,\%$ seulement). Sur les percentiles moins extrêmes en revanche, la
+configuration SoA est nettement plus favorable~: le \texttt{P99} y est
+inférieur d'un facteur~$2,6$ à~$10,8$ selon la cadence
+(section~\ref{subsec:comparaison-aos-soa}).
+\item Le \textit{matching} sur \texttt{OrderBookSoA} (Jalon~2) affiche par
+ailleurs une médiane de \SI{41}{}~à~\SI{42}{\nano\second} sur l'ensemble des
+scénarios mesurés, y compris le cas le plus défavorable pour la
+\textit{baseline} (\texttt{cancelWorstCase}, $k=5\,000$), où le Jalon~0
+atteint \SI{4792}{\nano\second} pour \SI{42}{\nano\second} au Jalon~2
+(cf.~tableau~\ref{tab:jalon2-mesures}). Cette contribution demeure
+négligeable devant celle du transport, quelle que soit la configuration.
+\end{itemize}
+
+Le \texttt{P99.995} consolidé, seul percentile réellement comparable à
+l'exigence, reste supérieur à la cible d'une cinquantaine de microsecondes
+dans toutes les configurations mesurées, avec un facteur compris entre
+$\times 2{,}8$ (transport seul, meilleure cadence) et $\times 10{,}3$
+(configuration SoA, cadence la plus défavorable). Aucune configuration ne
+satisfait donc l'exigence à ce stade, ce qui reste attendu~: ces mesures
+portent sur des composantes isolées, non sur le pipeline complet incluant la persistance, dont l'assemblage constitue une perspective d'extension de ce travail.
+
+\subsection{Bilan de débit}
+
+Le signal le plus favorable concerne la cible finale~: le transport comme
+le \textit{matching} demeurent tous deux stables à
+\SI{1000000}{msg\per\second}, avec une médiane de transit inchangée à
+\SI{125}{\nano\second} que le \textit{matching} soit assuré par
+\texttt{MatchingEngine} ou \texttt{MatchingEngineSoA}
+(section~\ref{subsec:comparaison-aos-soa}), et c'est également à cette
+cadence que l'écart entre les deux configurations sur le \texttt{P99.995}
+consolidé est le plus faible ($+5,2\,\%$), suggérant que le régime de
+charge le plus proche de la cible finale est aussi celui où l'interaction
+défavorable entre SoA et queue de distribution se manifeste le moins. Ce
+résultat reste cohérent avec l'objectif affiché d'un débit cible du
+million d'opérations par seconde, bien qu'il reste, là encore, à confirmer
+sur un pipeline assemblé plutôt que sur des composantes prises séparément.
+
+\subsection{Réponse à la problématique}
+
+La problématique posée en introduction demandait si l'alignement de
+l'architecture logicielle sur les contraintes matérielles permet de
+transformer la JVM en une plateforme déterministe et performante. Le
+parcours des trois jalons permet d'y répondre de façon nuancée mais nette.
+
+Sur la \textbf{latence typique}, la réponse est franchement positive : le
+passage du verrou au transport \textit{lock-free} (Jalon~1) réduit la
+médiane de transit cross-thread d'un facteur d'environ trente-six, et le
+passage du modèle objet au \textit{Data-Oriented Design} (Jalon~2) porte le
+\textit{matching} à une latence médiane quasi constante d'une quarantaine
+de nanosecondes, insensible à la profondeur du carnet là où la
+\textit{baseline} se dégradait d'un facteur cent. L'alignement sur le
+matériel, suppression du \textit{false sharing} par \textit{padding},
+localité spatiale des tableaux de primitifs, élimination du
+\textit{pointer chasing}, produit donc des gains réels, mesurés, et
+cohérents avec la littérature industrielle.
+
+Sur le \textbf{déterminisme de la queue de distribution}, en revanche, la
+réponse est plus mesurée. L'exigence de latence au percentile~99,995 reste
+hors d'atteinte à ce stade, dépassant la cible d'un facteur deux à dix
+selon la configuration. Surtout, le résidu de latence extrême n'est plus
+gouverné par le code applicatif, désormais proche du plancher de
+résolution de l'instrument, mais par des perturbations exogènes comme les décisions de l'ordonnanceur que ces trois
+jalons ne visaient pas à traiter. Le diagnostic le plus important de ce
+mémoire est peut-être là : une fois l'architecture logicielle alignée sur
+le matériel, le facteur limitant se déplace du logiciel applicatif vers
+l'environnement d'exécution lui-même.
+
+Ce déplacement dessine les \textbf{perspectives} de ce travail. Les
+optimisations documentées dans l'état de l'art mais non implémentées ici
+attaquent précisément ce résidu exogène : l'isolation des cœurs
+(\textit{CPU pinning}, \texttt{isolcpus}) contre les décisions de
+l'ordonnanceur, le \textit{kernel bypass} et la persistance
+\textit{Zero-Copy} (Jalon~6) contre le coût de la pile réseau et des accès
+disque sur le chemin critique, et une stratégie d'attente adaptative pour
+le consommateur du \textit{Ring Buffer} contre le compromis
+\textit{spin-wait}/\textit{blocking-wait}. L'assemblage d'un pipeline
+complet de bout en bout, mesuré sous charge simultanée plutôt que
+composante par composante, constitue le prérequis à toute validation
+formelle des exigences non-fonctionnelles.
+
+En définitive, ce mémoire démontre que la \textit{mechanical sympathy}
+transforme effectivement la JVM en une plateforme à faible latence typique
+et hautement déterministe sur le chemin applicatif, tout en rappelant que
+le déterminisme de bout en bout, au percentile le plus exigeant, ne
+s'obtient qu'en prolongeant cet alignement au-delà du code, jusqu'à
+l'ordonnanceur et au matériel réseau.

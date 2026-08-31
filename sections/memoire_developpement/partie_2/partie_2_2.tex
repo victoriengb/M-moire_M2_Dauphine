@@ -15,9 +15,9 @@ Le pipeline a pour objectif de garantir qu'aucune régression de performance ne 
 À l'échelle macro, le pipeline est structuré en trois jobs séquentiels à responsabilités disjointes, comme l'illustre la figure~\ref{fig:pipeline-continuous-benchmarking}. À l'échelle micro, chaque job délègue à un outil spécialisé :
 
 \begin{itemize}
-    \item \textbf{Job 1 --- \textit{Correctness gate}} (\texttt{build-and-test}) : Maven compile le projet et exécute la suite de tests unitaires via \texttt{mvn -B verify}. Les jobs de performance ne s'exécutent que si ce verrou de correction fonctionnelle est franchi.
-    \item \textbf{Job 2 --- \textit{Performance gate}} (\texttt{benchmark}) : les tests unitaires sont délibérément sautés (\texttt{-DskipTests}) pour ne pas dupliquer le travail du job précédent. JMH exécute les benchmarks et produit un fichier \texttt{jmh-result.json} au format JSON natif, publié en artefact de pipeline afin de découpler la production du résultat de son analyse.
-    \item \textbf{Job 3 --- \textit{Regression gate}} (\texttt{compare-baseline}) : le script \texttt{compare-benchmarks.sh} télécharge l'artefact et le compare à la baseline versionnée dans le dépôt (\texttt{benchmarks/baseline.json}). Le résultat est publié dans le \textbf{Job Summary} de GitHub Actions, directement visible dans l'interface du run sans permissions supplémentaires.
+    \item \textbf{Job 1 - \textit{Correctness gate}} (\texttt{build-and-test}) : Maven compile le projet et exécute la suite de tests unitaires via \texttt{mvn -B verify}. Les jobs de performance ne s'exécutent que si ce verrou de correction fonctionnelle est franchi.
+    \item \textbf{Job 2 - \textit{Performance gate}} (\texttt{benchmark}) : les tests unitaires sont délibérément sautés (\texttt{-DskipTests}) pour ne pas dupliquer le travail du job précédent. JMH exécute les benchmarks et produit un fichier \texttt{jmh-result.json} au format JSON natif, publié en artefact de pipeline afin de découpler la production du résultat de son analyse.
+    \item \textbf{Job 3 - \textit{Regression gate}} (\texttt{compare-baseline}) : le script \texttt{compare-benchmarks.sh} télécharge l'artefact et le compare à la baseline versionnée dans le dépôt (\texttt{benchmarks/baseline.json}). Le résultat est publié dans le \textbf{Job Summary} de GitHub Actions, directement visible dans l'interface du run sans permissions supplémentaires.
 \end{itemize}
 
 \begin{figure}[H]

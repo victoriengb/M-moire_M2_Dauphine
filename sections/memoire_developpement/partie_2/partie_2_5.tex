@@ -1,0 +1,361 @@
+\subsection{Jalon 2 - Du modèle objet au \textit{Data-Oriented Design}}
+
+Le jalon 1 a permis d'atteindre une latence déjà satisfaisante mais encore hors des objectifs de nos exigences non fonctionnelles. L'algorithme et le mécanisme de communication inter-thread ne sont plus les facteurs limitant l'optimisation. Ceux-ci relèvent désormais des perturbations extérieures au code applicatif, avec les pauses \textit{Garbage Collector} notamment. Cette perturbation peut être adressée par l'architecture logicielle adoptée. Nous adopterons donc une approche \textit{Structure of Arrays on-heap} ainsi qu'une structure de données \textit{off-heap}. Ainsi, nous allons réorganiser \textit{OrderBook} qui sera notre classe centrale pour ce jalon. Elle sera composée de tableaux de primitifs et d'une \textit{HashMap} hors du tas, donc non gérée par le \textit{Garbage Collector}, tirée de la bibliothèque \textit{Agrona}. Ces choix permettent plusieurs choses :
+
+\begin{itemize}
+    \item Premièrement, ils limitent les pauses \textit{Garbage Collector} en allouant l'ensemble des tableaux une seule fois à l'initialisation du carnet, plutôt que de créer de nouveaux objets à chaque opération de \textit{matching}.
+    \item Deuxièmement, ils permettent de limiter le phénomène de pointer chasing qui consiste en de multiples indirections pour suivre les références vers les valeurs primitives contenues par les objets.
+    \item Enfin, le choix de tableaux primitifs permet de bénéficier de la localité spatiale des données, hypothèse sur laquelle se base le \textit{hardware prefetcher} pour charger en avance les données depuis la RAM dans les lignes de cache.
+\end{itemize}
+
+Ce jalon résout également des problèmes ouverts au jalon 0. L'analyse JOL de la classe \texttt{Order} y avait révélé, sur nos propres mesures, une empreinte de 56 octets par ordre dont 16 d'en-tête et d'alignement sans signification métier, un réordonnancement des champs décidé par la JVM et non par le programme, et deux niveaux d'indirection pour lire un simple \texttt{Side} ou un \texttt{Status}, l'énumération n'étant pas stockée dans l'objet mais référencée depuis lui. Le \textit{Data-Oriented Design} est la réponse directe à ces trois observations : il ne s'agit plus d'optimiser la manipulation d'objets, mais de supprimer l'objet comme unité de stockage pour le remplacer par des structures de données de primitifs.
+
+\subsubsection{Conception du \textit{layout} : trois groupes dérivés du besoin}
+
+La démarche retenue pour cette conception mérite d'être explicitée, car elle diffère de celle des jalons précédents. Plutôt que de transposer mécaniquement la structure du Jalon 0, \texttt{TreeMap} de \texttt{Deque} d'objets, en une version « éclatée en tableaux », les structures ont été dérivées méthode par méthode à partir de la question : \textit{quelle opération cette méthode effectue-t-elle, sur quelle donnée, et quelle structure primitive la rend la plus directe ?} Cette approche, conforme au principe énoncé par Mike Acton (\textit{laisser les données dicter la structure}), a fait émerger trois groupes aux responsabilités disjointes, ainsi qu'un index externe.
+
+\paragraph{Groupe 1 - les données de l'ordre, indexées par \textit{slot}.} Sept tableaux parallèles de types primitifs (\texttt{orderIds}, \texttt{prices}, \texttt{originalQuantities}, \texttt{remainingQuantities}, \texttt{createdAt}, \texttt{sides}, \texttt{statuses}), dans lesquels un indice unique, le \textit{slot}, désigne le même ordre à travers tous les tableaux. Un ordre n'est plus un objet mais un entier valide simultanément dans sept tableaux. L'en-tête d'objet disparaît, le \textit{layout} devient entièrement déterminé par le programme, et les énumérations \texttt{Side} et \texttt{Status} sont encodées en \texttt{byte}, supprimant l'indirection observée au Jalon 0.
+
+Le \textit{slot} est délibérément découplé de l'\texttt{orderId}. Cette décision fait suite à l'examen d'une alternative séduisante mais problématique, détaillée en section~\ref{sec:jalon2-alternatives}.
+
+\paragraph{Groupe 2 --- le chaînage FIFO par niveau de prix.} Le \textit{price-time priority} impose qu'à prix égal, le premier ordre arrivé soit servi en premier. Le Jalon 0 déléguait cette contrainte à une \texttt{Deque} par niveau de prix. En \textit{Structure-of-Arrays}, elle est portée par une \textbf{liste doublement chaînée par indices} : deux tableaux \texttt{nextOrderIndex} et \texttt{previousOrderIndex}, indexés par \textit{slot}, où chaque ordre connaît son successeur et son prédécesseur dans la file de son propre tick. La sentinelle \texttt{EMPTY} ($-1$) marque les extrémités.
+
+Ces deux tableaux sont complétés par quatre tableaux indexés par tick \texttt{buyLevelHead}, \texttt{buyLevelTail}, \texttt{sellLevelHead}, \texttt{sellLevelTail} qui donnent, pour un prix donné, le premier et le dernier ordre de sa file. La \textit{tail} est indispensable : sans elle, insérer un ordre en fin de file exigerait de parcourir toute la chaîne depuis la tête, ramenant une opération $O(1)$ à $O(k)$.
+
+Il convient de souligner qu'une seule paire de tableaux de chaînage suffit pour l'ensemble des dix millions de niveaux de prix possibles. Le chaînage étant indexé par \textit{slot} et non par tick, plusieurs files indépendantes coexistent dans les mêmes tableaux sans jamais se rencontrer : chaque file n'est parcourue qu'en partant de sa propre \texttt{head(tick)} qui représente la tête au sein de la file pour un prix donné.
+
+\paragraph{Groupe 3 - les niveaux de prix actifs.} Les tableaux du Groupe 2 sont indexés par slot sur toute la plage $[0, 10\,000\,000)$ et sont donc creux : la quasi-totalité des niveaux est vide en permanence. Répondre à « quel est le meilleur prix actuellement occupé ? » par un balayage de cette plage serait notablement sous-optimal.
+
+Deux tableaux compacts et triés en permanence, \texttt{activeBuyTicks} en ordre décroissant, \texttt{activeSellTicks} en ordre croissant, maintiennent la seule liste des ticks effectivement occupés. Le meilleur prix est alors lu en $O(1)$ à l'indice $0$, et le meilleur ordre s'obtient par une cascade de trois lectures, une par groupe :
+
+\begin{lstlisting}[language=Java, caption={Composition des trois groupes pour obtenir le meilleur bid}]
+public long bestBidOrderId() {
+    if (this.activeBuyLevelCount == 0)
+        return -1L;
+    int bestTick = this.activeBuyTicks[0];   // Groupe 3 : meilleur tick
+    int slot = this.buyLevelHead[bestTick];  // Groupe 2 : premier ordre
+    return this.orderIds[slot];              // Groupe 1 : son identifiant
+}
+\end{lstlisting}
+
+Le signal de ces deux transitions est disponible sans surcoût de structure de données supplémentaire : la valeur de \texttt{head(tick)}, lue en $O(1)$ avant l'insertion ou après le retrait, indique directement si le tick est déjà connu. La position d'insertion ou de suppression dans le tableau trié est ensuite localisée par recherche dichotomique en $O(\log n)$, le décalage des éléments concernés s'effectuant en $O(k)$, où $k$ est le nombre de niveaux actifs situés au-delà du tick concerné.
+
+\paragraph{Index externe.} Une commande \texttt{CANCEL} arrive avec un \texttt{orderId}, jamais avec un \textit{slot}. La traduction est assurée par une \texttt{Long2LongHashMap} d'Agrona, table de hachage à clés et valeurs primitives, sans \textit{autoboxing}, conformément à l'usage décrit dans l'état de l'art. Une \texttt{HashMap<Long, Integer>} standard y aurait alloué deux objets par entrée, réintroduisant précisément les pauses \textit{Garbage Collector} que ce jalon cherche à supprimer.
+
+\subsubsection{Alternatives écartées}
+\label{sec:jalon2-alternatives}
+
+Quatre pistes ont été explorées puis abandonnées au cours de la conception. Leur mention n'est pas anecdotique : chacune a été écartée pour une raison précise qui éclaire la structure finalement retenue.
+
+\textbf{L'indexation directe des tableaux par \texttt{orderId}.} L'idée est que placer l'ordre d'identifiant 10\,000 à l'indice 10\,000 supprimerait entièrement l'index externe et son coût de hachage. Elle se heurte à une objection : le générateur d'identifiants étant strictement croissant, un \textit{slot} libéré ne pourrait \textbf{jamais} être réutilisé, aucun ordre futur ne portant à nouveau le même identifiant. La mémoire du carnet croîtrait alors proportionnellement au volume cumulé de commandes traitées depuis le démarrage, et non à sa profondeur réelle à un instant donné. Le recyclage circulaire des emplacements, indispensable à un système fonctionnant en continu, deviendrait structurellement impossible. La robustesse a primé sur le gain d'une indirection.
+
+\textbf{La compaction par décalage lors du retrait.} Retirer un ordre du milieu d'une file en décalant tous les suivants d'une position aurait un coût $O(k)$ sur la profondeur du niveau de prix, exactement la complexité de \texttt{OrderBook.remove()} documentée comme limitation au Jalon 0, et que ce jalon a précisément pour objectif d'éliminer. Le chaînage rend cette compaction inutile : retirer un maillon revient à faire pointer ses deux voisins l'un vers l'autre, sans toucher au reste de la file.
+
+\textbf{Le parcours exceptionnel pour retrouver le prédécesseur.} Une liste \textit{simplement} chaînée aurait suffi pour la majorité des cas. Elle échoue sur un seul scénario : l'annulation isolée du dernier maillon d'une file, lorsque les ordres précédents n'ont pas encore été consommés. Sans champ \texttt{previous}, retrouver le nouveau \textit{tail} exigerait de reparcourir la file depuis sa tête. Ce scénario est certes peu fréquent, un \textit{match} consomme toujours depuis la tête, jamais depuis la fin mais rien n'empêche un participant d'annuler l'ordre qu'il vient de soumettre. L'ajout d'un second tableau \texttt{previousOrderIndex} garantit le $O(1)$ dans tous les cas, au prix d'un tableau supplémentaire de $4 \times capacity$ octets. L'enjeu de ce mémoire étant la performance y compris dans le cas exceptionnel, ce coût mémoire a été accepté.
+
+\textbf{Le statut \texttt{CANCELED}.} Le Jalon 0 conservait un état \texttt{CANCELLED} explicite sur l'objet \texttt{Order}, qui survivait à son retrait du carnet jusqu'au passage du collecteur. Cette notion perd tout support en \textit{Structure-of-Arrays} : le \textit{slot} étant immédiatement rendu au pool de réutilisation, aucune fenêtre temporelle n'existe pendant laquelle un ordre serait à la fois présent dans le carnet et marqué comme annulé. La constante a donc été supprimée plutôt que maintenue comme code mort. C'est une conséquence assumée du changement de modèle, non un oubli.
+
+\subsubsection{Implémentation : la synchronisation des trois groupes}
+
+La difficulté propre à cette structure n'est pas algorithmique mais organisationnelle : une insertion ou un retrait correct doit maintenir la cohérence de trois groupes de tableaux \textbf{simultanément}, plus l'index externe. Un manquement sur l'un d'eux ne provoque aucune exception, un indice erroné lit silencieusement une donnée voisine là où une référence \texttt{null} aurait échoué bruyamment. C'est le prix du \textit{Data-Oriented Design}, et il porte principalement sur le temps de mise au point.
+
+L'insertion illustre cette orchestration. Les vérifications préalables précèdent toute écriture, garantissant qu'un échec ne laisse aucune trace partielle ; puis la lecture de \texttt{head(tick)} détermine, en une seule opération, à la fois le mode de chaînage (Groupe 2) et la nécessité d'enregistrer un nouveau niveau actif (Groupe 3).
+
+\begin{lstlisting}[language=Java, caption={Chaînage et enregistrement du niveau lors d'une insertion}]
+if (this.sideHead(sideOrder)[priceInTicks] != EMPTY){
+    int slotTail = this.sideTail(sideOrder)[priceInTicks];
+    this.previousOrderIndex[slot] = slotTail;
+    this.nextOrderIndex[slotTail] = slot;
+    this.sideTail(sideOrder)[priceInTicks] = slot;
+}else{
+    this.sideHead(sideOrder)[priceInTicks] = slot;
+    this.sideTail(sideOrder)[priceInTicks] = slot;
+    this.nextOrderIndex[slot] = EMPTY;
+    this.previousOrderIndex[slot] = EMPTY;
+
+    // Tick nouvellement occupe : il rejoint la liste triee des
+    // niveaux actifs. Cette branche, et elle seule, touche au Groupe 3.
+    if (sideOrder == SIDE_SELL){
+        int activeIndex = this.binarySearchActiveIndex(
+            this.activeSellTicks, this.activeSellLevelCount, priceInTicks, false);
+        this.activeSellLevelCount = this.insertActiveTick(
+            this.activeSellTicks, this.activeSellLevelCount, priceInTicks, activeIndex);
+    }else{
+        int activeIndex = this.binarySearchActiveIndex(
+            this.activeBuyTicks, this.activeBuyLevelCount, priceInTicks, true);
+        this.activeBuyLevelCount = this.insertActiveTick(
+            this.activeBuyTicks, this.activeBuyLevelCount, priceInTicks, activeIndex);
+    }
+}
+\end{lstlisting}
+
+L'ordre des trois écritures de la première branche n'est pas indifférent. La valeur de \texttt{tail(tick)} devant servir à deux recâblages avant d'être elle-même écrasée, elle est capturée dans une variable locale préalable, une discipline systématique dans cette classe, appliquée à l'identique dans \texttt{remove()} où les deux voisins d'un maillon sont lus avant tout recâblage.
+
+\paragraph{La recherche dichotomique manuelle.} L'insertion d'un tick dans un tableau trié exige d'en localiser la position. La méthode \texttt{Arrays.binarySearch} de la bibliothèque standard n'est pas utilisable ici : sa seule surcharge acceptant un \texttt{Comparator} personnalisé, indispensable pour l'ordre décroissant du côté acheteur, opère sur des tableaux d'objets \texttt{T[]}, ce qui exigerait de convertir les \texttt{int} en \texttt{Integer} et réintroduirait l'allocation que ce jalon élimine partout ailleurs. La recherche a donc été réimplémentée, paramétrée par le sens de tri :
+
+\begin{lstlisting}[language=Java, caption={Recherche dichotomique adaptee aux deux sens de tri}]
+private int binarySearchActiveIndex(int[] activeTicks, int activeLevelCount,
+                                    int tick, boolean descending) {
+    int lowerBound = 0;
+    int upperBound = activeLevelCount;
+
+    int mid;
+    while (lowerBound < upperBound) {
+        mid = lowerBound + (upperBound - lowerBound) / 2;
+        boolean shouldGoRight = descending
+                ? activeTicks[mid] > tick
+                : activeTicks[mid] < tick;
+
+        if (shouldGoRight) {
+            lowerBound = mid + 1;
+        } else {
+            upperBound = mid;
+        }
+    }
+    return lowerBound;
+}
+\end{lstlisting}
+
+\paragraph{Le retrait et ses quatre cas.} Le dé-chaînage est symétrique de l'insertion mais distingue quatre situations selon la position du maillon retiré : au milieu de la file (recâblage bilatéral des deux voisins), en tête (avancement de \texttt{head}, nettoyage du \texttt{previous} du successeur), en queue (recul de \texttt{tail}, nettoyage du \texttt{next} du prédécesseur), ou seul dans sa file, ce dernier cas étant le seul à déclencher la sortie du tick de la liste des niveaux actifs.
+
+\subsubsection{Le moteur de matching sur indices}
+
+\texttt{MatchingEngineSoA} reprend intégralement la logique de \texttt{MatchingEngine}, \textit{price-time priority}, prix d'exécution fixé par l'ordre résident, \textit{taker} invariant pendant toute la boucle en n'en modifiant que la représentation : des \texttt{orderId} de type \texttt{long} circulent là où des références \texttt{Order} transitaient.
+
+Trois différences structurelles méritent d'être signalées.
+
+\begin{itemize}
+    \item Premièrement, le \textit{side} du \textit{taker} est transmis en paramètre explicite à \texttt{match()} plutôt que relu depuis le carnet. L'appelant le détient déjà, l'information provenant directement de la commande ; le faire relire par \texttt{OrderBookSoA} constituerait un aller-retour sans valeur ajoutée.
+    \item Deuxièmement, la quantité restante et les prix sont relus à chaque itération via \texttt{remainingQuantityOf()} et \texttt{priceOf()}, plutôt que suivis dans des variables locales. Ce choix privilégie une source de vérité unique, l'état du carnet, au prix de quelques lectures supplémentaires, toutes en $O(1)$ par accès direct au \textit{slot}.
+    \item Troisièmement, l'absence de contrepartie est signalée par la sentinelle $-1$ et non par une exception. Un carnet vide d'un côté est un état de marché parfaitement normal, non une anomalie ; le signaler par une exception contraindrait la boucle de \textit{matching} à un traitement d'exception à chaque itération, pour un cas attendu. Ce contrat reproduit celui du Jalon 0, où \texttt{bestBid()} retournait \texttt{null} plutôt que de lever une exception.
+\end{itemize}
+
+
+
+\begin{lstlisting}[language=Java, caption={Boucle de matching sur identifiants}]
+private List<Trade> match(long takerId, Side takerSide, long executionTime) {
+    List<Trade> trades = new ArrayList<>();
+
+    while (orderBook.remainingQuantityOf(takerId) > 0) {
+        long makerId = bestCounterparty(takerSide);
+        if (makerId == -1L)
+            break;
+
+        int takerPrice = this.orderBook.priceOf(takerId);
+        int makerPrice = this.orderBook.priceOf(makerId);
+        if (!isCrossed(takerSide, takerPrice, makerPrice))
+            break;
+
+        int quantity = Math.min(this.orderBook.remainingQuantityOf(takerId),
+                                this.orderBook.remainingQuantityOf(makerId));
+
+        this.orderBook.fill(takerId, quantity);
+        this.orderBook.fill(makerId, quantity);
+        trades.add(buildTrade(takerId, makerId, takerSide,
+                              makerPrice, quantity, executionTime));
+
+        if (this.orderBook.isFilled(makerId))
+            this.orderBook.remove(makerId);
+        if (this.orderBook.isFilled(takerId))
+            this.orderBook.remove(takerId);
+    }
+    return trades;
+}
+\end{lstlisting}
+
+\paragraph{La conversion des prix.} Le carnet ne manipule que des entiers ; les commandes portent un prix en \texttt{double}, hérité du modèle du Jalon 0. La conversion est isolée dans une méthode dédiée, à la frontière du système :
+
+\begin{lstlisting}[language=Java, caption={Conversion du prix en ticks entiers}]
+private int toPriceInTicks(double price) {
+    return (int) Math.round(price * 100);
+}
+\end{lstlisting}
+
+Le facteur cent traduit l'échelle du centime, conformément au bornage des prix posé dans les exigences non-fonctionnelles. Le recours à \texttt{Math.round} plutôt qu'à une troncature directe n'est pas une précaution contre une imprécision métier, un prix monétaire n'a pas de sens en deçà du centime, mais contre la représentation binaire des flottants : $100{,}10 \times 100$ peut produire $10009{,}999\ldots$ plutôt que $10010$ exactement, qu'une troncature ramènerait à un tick erroné.
+
+\paragraph{La dette d'horodatage, corrigée.} Le Jalon 0 avait documenté l'appel à \texttt{Instant.now()} dans la construction du \textit{Trade} comme une limitation à corriger « dès le Jalon 1 », un appel système sur le chemin critique du \textit{matching}, source de latence non déterministe. Ce report n'a jamais eu lieu au jalon annoncé. Il est traité ici : l'horodatage de la commande (\texttt{OrderCommand.createdAt()}, produit à la source par le générateur) est propagé jusqu'à \texttt{buildTrade()}, supprimant définitivement l'appel système du chemin chaud. Le fait que cette correction ait attendu deux jalons de plus que prévu illustre une réalité de la conduite de projet qu'il serait malhonnête de masquer : une dette documentée n'est pas une dette résolue.
+
+\subsubsection{Complexité obtenue et limites de la structure}
+
+Le tableau~\ref{tab:jalon2-complexites} compare les complexités des opérations principales entre la \textit{baseline} et le \textit{Structure-of-Arrays}. Il convient d'en lire les nuances plutôt que le seul verdict global.
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabular}{|l|l|l|}
+        \hline
+        Opération & Jalon 0 (\texttt{TreeMap} + \texttt{Deque}) & Jalon 2 (SoA) \\
+        \hline
+        Insertion d'un ordre & $O(\log P)$ & $O(1)$, ou $O(L)$ si nouveau niveau \\
+        Retrait par \texttt{orderId} & $O(\log P) + O(k)$ & $O(1)$, ou $O(L)$ si niveau vidé \\
+        Lecture du meilleur prix & $O(\log P)$ & $O(1)$ \\
+        Lecture d'un ordre par \texttt{orderId} & $O(1)$ & $O(1)$ \\
+        \hline
+    \end{tabular}
+    \caption{Complexités comparées. $P$ désigne le nombre de niveaux de prix distincts dans l'arbre, $k$ la profondeur d'un niveau, $L$ le nombre de niveaux actuellement actifs.}
+    \label{tab:jalon2-complexites}
+\end{table}
+
+Le gain principal porte sur le retrait : la composante $O(k)$ du Jalon 0, due au parcours linéaire de la \texttt{Deque} pour localiser l'ordre à supprimer, disparaît intégralement grâce au chaînage doublement lié. C'est la correction de la limitation documentée dès le Jalon 0 et jamais mesurée jusqu'ici.
+
+Ce gain n'est toutefois pas gratuit, et il serait malhonnête de présenter cette structure comme uniformément supérieure. Le maintien d'un tableau trié et contigu pour les niveaux actifs déplace un coût : la création ou la disparition complète d'un niveau de prix impose un décalage en $O(L)$ sur la profondeur du carnet. Ce compromis a été retenu parce que ces deux événements sont notablement plus rares que l'insertion d'un ordre à un niveau déjà existant, plusieurs ordres partageant typiquement un même prix avant que celui-ci ne se vide, et parce qu'il achète en contrepartie un accès en $O(1)$ à l'opération la plus fréquente de tout le système : la lecture du meilleur prix, appelée à chaque itération de la boucle de \textit{matching}.
+
+Deux autres limites doivent être énoncées. La première est le coût mémoire des tableaux indexés par tick : six tableaux de $priceTicks$ entiers, soit $192$ Mo pour une plage de dix millions de niveaux, alloués intégralement à la construction quelle que soit l'occupation réelle du carnet. Ce dimensionnement privilégie délibérément un accès direct garanti à une empreinte mémoire minimale.
+
+La vérification empirique de ces complexités asymptotiques a été conduite en reprenant le protocole de mesure établi au Jalon 0 (\texttt{MatchingEngineBenchmark}, mode \texttt{SampleTime}, \texttt{Fork(1)}), décliné à l'identique sur \texttt{MatchingEngineSoABenchmark}. Les scénarios \texttt{cancelBestCase} et \texttt{cancelWorstCase}, construits dès l'Exercice 4 mais jamais exploités faute d'un point de comparaison, prennent ici tout leur sens : ils isolent précisément l'opération dont la complexité diffère entre les deux architectures.
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabular}{|l|r|r|r|}
+        \hline
+        Scénario & Jalon 0 (P50) & Jalon 2 (P50) & Facteur \\
+        \hline
+        \texttt{restingOrder} & 42 ns & 41 ns & $\approx$ 1 \\
+        \texttt{fullMatch} & 83 ns & 42 ns & $\times 2$ \\
+        \texttt{partialMatch} & 83 ns & 42 ns & $\times 2$ \\
+        \texttt{cancelBestCase} ($k=1$) & 41 ns & 41 ns & $\approx 1$ \\
+        \texttt{cancelWorstCase} ($k=5\,000$) & 4\,792 ns & 42 ns & $\times 114$ \\
+        \hline
+    \end{tabular}
+    \caption{Latence médiane par scénario, Jalon 0 contre Jalon 2. $k$ désigne la profondeur du niveau de prix au moment du retrait.}
+    \label{tab:jalon2-mesures}
+\end{table}
+
+\textbf{Le matching gagne un facteur constant, le retrait change de classe de complexité.} Sur les trois scénarios de \textit{matching} (\texttt{restingOrder}, \texttt{fullMatch}, \texttt{partialMatch}), le Structure-of-Arrays est au pire équivalent, au mieux deux fois plus rapide que la baseline, un gain net mais d'ordre constant, cohérent avec la suppression de l'en-tête d'objet et de l'indirection des énumérations documentée au Jalon 0. C'est sur le retrait que la différence change de nature.
+
+À profondeur $k=1$, les deux architectures sont indiscernables : 41 ns dans les deux cas, la localisation de l'ordre par l'index externe dominant largement le coût, identique de part et d'autre. C'est à $k=5\,000$ que l'écart se révèle : la médiane du Jalon 0 passe à 4\,792 ns, une dégradation de plus d'un ordre de grandeur, tandis que celle du Jalon 2 reste à 42 ns, rigoureusement indiscernable de son propre cas $k=1$. C'est la signature d'une opération dont le coût ne dépend plus de la profondeur de la file, conforme à la complexité $O(1)$ que le chaînage doublement lié visait à garantir.
+
+\textbf{Validation quantitative du modèle $O(k)$.} Une première mesure à $k=50$ n'avait révélé aucune dégradation perceptible (41 puis 42 ns), un résultat qui, pris isolément, aurait pu suggérer à tort que la limitation documentée depuis l'Exercice 1 était négligeable en pratique. Le passage à $k=5\,000$ dissipe cette ambiguïté et permet, rétrospectivement, de vérifier la cohérence quantitative des deux mesures : le coût additionnel observé à $k=5\,000$ rapporté au nombre d'éléments parcourus donne environ $0{,}96$ ns par élément, une valeur qui, appliquée à $k=50$, prédit un surcoût d'environ 48 ns, une grandeur effectivement en deçà du plancher de résolution de l'instrument de mesure observé dès le Jalon 1. La dégradation du Jalon 0 n'était donc pas absente à $k=50$, elle était simplement noyée dans le bruit de mesure. Cette cohérence entre deux points de mesure indépendants renforce la lecture structurelle du phénomène, plutôt qu'un artefact isolé.
+
+\textbf{Une nuance sur la queue de distribution.} L'écart se resserre sensiblement au-delà de la médiane : au \texttt{P99.99}, le Jalon 0 atteint 44\,808 ns contre 6\,414 ns pour le Jalon 2 sur \texttt{cancelWorstCase}, un facteur $\times 7$, notable mais très inférieur au $\times 114$ mesuré sur la médiane. Cette réduction de l'écart en queue de distribution est cohérente avec l'observation déjà faite au Jalon 1 : au-delà d'un certain percentile, la latence cesse d'être dominée par le coût algorithmique intrinsèque et devient de plus en plus le fait de perturbations exogènes, pauses du \textit{Garbage Collector}, décisions de l'ordonnanceur, communes aux deux architectures et insensibles au choix de structure de données.
+
+\textbf{Limite méthodologique.} Ces résultats proviennent d'une exécution unique par configuration (\texttt{Fork(1)}), cohérente avec le compromis vitesse/rigueur déjà assumé pour les mesures de développement courantes. L'écart mesuré sur la médiane (\texttt{cancelBestCase} contre \texttt{cancelWorstCase}) est suffisamment large, deux ordres de grandeur, pour qu'un biais inter-JVM isolé ne puisse raisonnablement l'expliquer ; la prudence déjà exercée au Jalon 1 sur la queue de distribution, en revanche, s'applique ici avec la même rigueur : les valeurs de \texttt{P99.9} et au-delà mériteraient une consolidation sur plusieurs \textit{runs} avant d'être présentées comme définitives.
+
+\subsection{Comparaison de latence de transport : RingBuffer (Jalon~1) vs RingBuffer avec MatchingEngineSoA (Jalon~2)}
+\label{subsec:comparaison-aos-soa}
+
+Le Jalon~1 a établi que le mécanisme de transport \textit{lock-free} réduit
+massivement la latence de transit par rapport à \texttt{ArrayBlockingQueue}
+(section~\ref{subsec:jalon1-ringbuffer}). Le Jalon~2 introduit une seconde
+variable : le remplacement du moteur de \textit{matching} orienté objet par
+\texttt{MatchingEngineSoA}, adossé au même transport \textit{RingBuffer}.
+Cette section isole l'effet de ce second changement, en comparant le
+\textit{RingBuffer} seul (Jalon~1) au \textit{RingBuffer} couplé à la
+structure \textit{Structure-of-Arrays} (Jalon~2), le mécanisme de transport
+demeurant strictement identique entre les deux configurations.
+
+\subsubsection{Protocole de mesure}
+
+Le protocole reprend à l'identique celui du Jalon~1~: un \textit{thread}
+producteur et un \textit{thread} consommateur séparés, une cadence
+d'émission cible fixée ($\{100\,000\text{, }500\,000\text{, }1\,000\,000\}
+~\text{msg/s}$), et une mesure de la latence de transit corrigée du biais
+de \textit{coordinated omission} (cf.~section~\ref{subsec:jalon1-ringbuffer}),
+sur un million d'échantillons par configuration. Seule diffère la nature du
+traitement exécuté par le \textit{thread} consommateur~: traitement par
+\texttt{MatchingEngine} orienté objet pour la configuration \textit{RingBuffer}
+seul, traitement par \texttt{MatchingEngineSoA} pour la seconde configuration.
+Suivant la démarche adoptée au Jalon~1 face à l'instabilité de la queue de
+distribution, chaque configuration a été exécutée sur cinq \textit{runs}
+indépendants, dont la médiane par percentile est retenue ci-après.
+
+\subsubsection{Résultats consolidés}
+
+\begin{table}[h]
+\centering
+\caption{Latence de transit comparée --- RingBuffer seul (Jalon~1, médiane
+sur 5~runs) vs RingBuffer avec MatchingEngineSoA (Jalon~2, médiane sur
+5~runs), selon la cadence d'émission cible}
+\label{tab:comparaison-ringbuffer-soa}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Cadence & Métrique & RingBuffer (Jalon~1) & RingBuffer + SoA (Jalon~2) & Écart \\
+\midrule
+\multirow{5}{*}{100\,000 msg/s}
+  & Moyenne   & 213 ns    & 227{,}6 ns  & $+6,9\%$ \\
+  & P50       & 125 ns    & 125 ns      & $=$ \\
+  & P99       & 541 ns    & 209 ns      & $\div 2,6$ \\
+  & P99.9     & 14\,799 ns & 12\,879 ns & $\div 1,1$ \\
+  & P99.995 (méd.\ 5~\textit{runs}) & 140\,543 ns & 319\,743 ns & $\times 2,3$ \\
+\midrule
+\multirow{5}{*}{500\,000 msg/s}
+  & Moyenne   & 239 ns    & 291{,}4 ns & $+21,9\%$ \\
+  & P50       & 125 ns    & 125 ns      & $=$ \\
+  & P99       & 1\,666 ns & 208 ns     & $\div 8,0$ \\
+  & P99.9     & 19\,791 ns & 20\,847 ns & $+5,3\%$ \\
+  & P99.995 (méd.\ 5~\textit{runs}) & 142\,975 ns & 515\,839 ns & $\times 3,6$ \\
+\midrule
+\multirow{5}{*}{1\,000\,000 msg/s}
+  & Moyenne   & 402 ns  & 301{,}0 ns   & $\div 1,3$ \\
+  & P50       & 125 ns  & 125 ns   & $=$ \\
+  & P99       & 5\,419 ns & 500 ns  & $\div 10,8$ \\
+  & P99.9     & 31\,967 ns & 21\,167 ns & $\div 1,5$ \\
+  & P99.995 (méd.\ 5~\textit{runs}) & 223\,103 ns & 234\,751 ns & $+5,2\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Interprétation}
+
+\paragraph{La médiane, toujours insensible au moteur de \textit{matching}.}
+Le P50 reste identique, \SI{125}{\nano\second}, dans les deux
+configurations et aux trois cadences, confirmant que le chemin nominal du
+transit cross-thread demeure dominé par le mécanisme de transport,
+indépendamment du traitement exécuté côté consommateur.
+
+\paragraph{Un profil différencié selon le percentile, non un gain ou une
+perte uniforme.} La consolidation sur cinq \textit{runs} de chaque
+configuration révèle un tableau plus nuancé que ne le laissait supposer
+une première comparaison sur \textit{run} unique. Sur le \texttt{P99}, la
+configuration SoA est nettement meilleure aux trois cadences, avec un
+facteur de gain compris entre~$2,6$ et~$10,8$. Sur le \texttt{P99.9}, les
+deux configurations deviennent quasiment indiscernables, avec un écart
+inférieur à~$10\,\%$ dans un sens comme dans l'autre selon la cadence.
+C'est uniquement au \texttt{P99.995}, le percentile visé par l'exigence
+non-fonctionnelle, que la configuration SoA se dégrade par rapport au
+\textit{RingBuffer} seul, d'un facteur~$2,3$ à~$3,6$ selon la cadence, sans
+que cet écart ne suive de tendance monotone avec la cadence
+($\times 2,3$ à~$100\,000$, $\times 3,6$ à~$500\,000$, puis un écart
+resserré à~$+5,2\,\%$ seulement à~$1\,000\,000$).
+
+Ce profil, gain net sur le percentile intermédiaire, dégradation
+localisée sur le percentile le plus extrême, écarte l'hypothèse d'un
+ralentissement structurel généralisé du chemin de traitement en
+configuration SoA, puisqu'un tel ralentissement se répercuterait de façon
+cohérente sur l'ensemble des percentiles élevés. Il oriente plutôt vers une
+sensibilité accrue de la configuration SoA aux perturbations exogènes
+extrêmes déjà caractérisées au Jalon~1 (pauses du \textit{Garbage
+Collector}, décisions de l'ordonnanceur), une sensibilité dont l'origine
+reste non identifiée à ce stade, et qui pourrait tenir soit à la variance
+d'échantillonnage inhérente à un estimateur portant sur cinq points
+seulement, soit à une interaction encore mal comprise entre la régularité
+du temps de traitement du \textit{matching} SoA et la dynamique du
+\textit{busy-spin} du consommateur.
+
+\paragraph{Limite méthodologique.}
+Les deux configurations comparées ici s'appuient désormais sur un nombre
+égal de \textit{runs} (cinq de chaque côté), ce qui renforce la
+comparabilité par rapport aux versions antérieures de cette analyse.
+L'estimateur du \texttt{P99.995} reste néanmoins construit sur cinq points
+seulement par configuration, ce qui limite sa robustesse face à un
+percentile aussi extrême, par nature très sensible aux valeurs aberrantes
+isolées~: l'écart observé pourrait se resserrer ou s'inverser à nouveau
+avec un échantillon plus large, et ne doit pas être présenté comme un
+résultat définitif sans consolidation supplémentaire.
+
+\subsubsection{Synthèse}
+
+Cette comparaison consolidée établit que le remplacement du moteur de
+\textit{matching} orienté objet par \texttt{MatchingEngineSoA} laisse
+inchangée la médiane du transit cross-thread, améliore nettement le
+percentile~99, laisse quasiment inchangé le percentile~99,9, et dégrade
+modérément le percentile~99,995 par rapport au \textit{RingBuffer} seul.
+Ce dernier point aurait mérité une attention particulière pour des travaux ultérieurs, dans la mesure où c'est précisément ce percentile que fixent les
+exigences non-fonctionnelles de latence~: l'apport du \textit{Data-Oriented
+Design} sur le \textit{matching}, déjà établi de façon indépendante
+(tab~\ref{tab:jalon2-complexites}), ne se traduit donc pas
+automatiquement par une amélioration de la latence de bout en bout au
+percentile le plus exigeant, et la cause de cette dégradation localisée
+devrait être investiguée avant d'être présentée comme un effet secondaire acquis
+du Jalon~2.

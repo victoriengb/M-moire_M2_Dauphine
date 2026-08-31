@@ -74,7 +74,7 @@ Le transit d'un paquet du fil vers l'application subit une cascade d'indirection
 Le \textit{Kernel Bypass} (via DPDK ou des piles propriétaires comme Solarflare Onload) court-circuite intégralement la couche logicielle de l'OS. La carte réseau écrit les données directement dans une zone mémoire partagée, accessible par l'application en mode utilisateur. L'impact de cette approche est triple :
 
 \begin{itemize}
-    \item Le thread dédié au réseau est épinglé sur un cœur CPU isolé et scrute en permanence les descripteurs de réception de la NIC. On élimine ainsi 100\% des interruptions et des changements de contexte.
+    \item Le thread dédié au réseau est épinglé sur un cœur CPU isolé et scrute en permanence les descripteurs de réception de la NIC. On limite ainsi les interruptions et les changements de contexte.
     
     \item L'application gère elle-même les couches de transport (ex: pile TCP/UDP en espace utilisateur), ce qui permet de pré-allouer des buffers et d'éviter toute allocation dynamique sur le chemin critique.
     
@@ -88,7 +88,7 @@ Le passage d'un protocole textuel (FIX, JSON) ou binaire à structure variable (
 
 \begin{itemize}
     \item \textbf{Élimination du coût de parsing et de l'allocation :} 
-    La transformation de flux ASCII en objets Java (ex: \texttt{String} ou \texttt{Double}) est une hérésie en basse latence. Elle déclenche des allocations sur le \textit{heap}, augmentant la pression sur le \textit{Garbage Collector} et générant des pauses \textit{Stop-The-World}. SBE adopte une approche \textit{Allocation-Free} : les données sont lues directement depuis des \textit{DirectBuffers} (souvent mappés via \textit{Agrona} que nous présenterons ultérieuerement), sans instanciation d'objets intermédiaires. 
+    La transformation de flux ASCII en objets Java (ex: \texttt{String} ou \texttt{Double}) est problématique en basse latence. Elle déclenche des allocations sur le \textit{heap}, augmentant la pression sur le \textit{Garbage Collector} et générant des pauses \textit{Stop-The-World}. SBE adopte une approche \textit{Allocation-Free} : les données sont lues directement depuis des \textit{DirectBuffers} (souvent mappés via \textit{Agrona} que nous présenterons ultérieurement), sans instanciation d'objets intermédiaires. 
     
     \item \textbf{Philosophie \textit{Copy-Free} et accès séquentiel:} 
     Le design de SBE repose sur le principe de l'accès \textit{streaming}. Contrairement aux protocoles nécessitant un \textit{backtracking} ou des indirections pour accéder aux champs variables, SBE impose que les champs à longueur variable (comme les chaînes de caractères) soient placés en fin de message. Cette contrainte garantit que le processeur accède à la mémoire de manière strictement séquentielle. Cette linéarité est optimale pour le \textbf{L1 Data Prefetcher}. Le CPU anticipe le chargement des prochaines \textit{cache lines} (64 octets) dans le cache L1 avant même que le code ne les sollicite, évitant ainsi des cycles d'attente (\textit{stalls}) de pipeline.

@@ -14,6 +14,10 @@
 \usepackage{listings}
 \usepackage{xcolor}
 
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{siunitx}
+
 % Définition du style pour les commandes bash
 \lstset{
     backgroundcolor=\color{gray!10},
@@ -47,7 +51,7 @@
         \vspace{1.5cm}
         
         \huge
-        \textbf{Comment l’alignement de l’architecture logicielle sur les contraintes matérielles et le tuning de l’environnement d’exécution permettent-ils de transformer la Java Virtual Machine en une plateforme déterministe et distribuée pour le trading haute fréquence ?}
+        \textbf{Comment l’alignement de l’architecture logicielle sur les contraintes matérielles permet-il de transformer la Java Virtual Machine en une plateforme déterministe et performante ?}
         
         \vspace{1.5cm}
         
@@ -93,8 +97,8 @@
 \newpage
 
 % Acronyms
-\phantomsection\relax
-\addcontentsline{toc}{section}{Acronyms}
+%\phantomsection\relax
+%\addcontentsline{toc}{section}{Acronyms}
 %\input{sections/acronyms}
 \newpage
 
@@ -116,11 +120,15 @@
 
 % Partie 2
 \input{sections/memoire_developpement/partie_2/partie_2_1.tex}
-\input{sections/memoire_developpement/partie_2/partie_2_2.tex}
+%\input{sections/memoire_developpement/partie_2/partie_2_2.tex}
 \input{sections/memoire_developpement/partie_2/partie_2_3.tex}
 \input{sections/memoire_developpement/partie_2/partie_2_4.tex}
+\input{sections/memoire_developpement/partie_2/partie_2_5.tex}
 %\include{sections/contexte} ADD A NEW FILE IN sections/ % AND PUT NEXT SECTIONS
 % HERE % \include{sections/conclusion}
+
+% Conclusion
+\input{sections/memoire_developpement/conclusion.tex}
 
 % Bibliography
 \addcontentsline{toc}{section}{Bibliography}
