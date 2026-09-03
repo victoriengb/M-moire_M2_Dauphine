@@ -14,7 +14,7 @@ Parallèlement au logiciel, le matériel intervient via les requêtes d'interrup
 
 Afin de résoudre les context switches imposés par l'ordonnanceur, une technique consiste à isoler chaque \textit{thread} de l'application sur un cœur, c'est le \textit{CPU pinning}. En veillant à ce qu'un seul \textit{thread} soit présent par cœur, le CPU ne déclenche pas de changement de contexte. On veillera alors dans le chemin critique à ne jamais créer plus de \textit{threads} que de cœurs CPU. Imaginons un CPU possédant huit cœurs, le \textit{matching engine} possédera sept \textit{threads}, afin de garantir que les sept \textit{threads} critiques du moteur de \textit{matching} ne subissent aucune préemption, l'isolation des cœurs est configurée au niveau du chargeur d'amorçage via la directive \texttt{isolcpus} au sein du fichier \textit{/etc/default/grub}:
 
-\begin{lstlisting}[caption={Configuration de l'isolation des cœœurs dans GRUB}]
+\begin{lstlisting}[caption={Configuration de l'isolation des cœurs dans GRUB}]
 GRUB_CMDLINE_LINUX_DEFAULT="isolcpus=1,2,3,4,5,6,7 nohz_full=1,2,3,4,5,6,7"
 \end{lstlisting}
 

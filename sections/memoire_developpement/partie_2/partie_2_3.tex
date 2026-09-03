@@ -286,7 +286,7 @@ public void run() {
 }
 \end{lstlisting}
 
-Une limitation documentée mérite d'être soulignée : \texttt{Thread.sleep()} ne résout que des délais entiers en millisecondes. Pour un taux cible de 10\,000 ordres/seconde, l'inter-arrivée moyenne théorique est de 0,1\,ms — valeur tronquée à 0\,ms par la conversion en \texttt{long} dans 99,995\,\% des cas. À ce taux, le générateur produit donc en boucle quasi continue plutôt que d'approximer un vrai processus de Poisson. Ce comportement est accepté comme limitation documentée de la baseline : une implémentation précise à haute fréquence (via \texttt{LockSupport.parkNanos()}) consommerait un cœur CPU en continu pour le seul rythme des arrivées, ce qui fausserait les mesures de charge du système sous test. Le \textit{seed} du générateur aléatoire est fixée à 42, ce qui garantit le déterminisme du jeu de commandes entre deux exécutions — condition nécessaire pour que les tests de régression soient reproductibles.
+Une limitation documentée mérite d'être soulignée : \texttt{Thread.sleep()} ne résout que des délais entiers en millisecondes. Pour un taux cible de 10\,000 ordres/seconde, l'inter-arrivée moyenne théorique est de 0,1\,ms — valeur tronquée à 0\,ms par la conversion en \texttt{long} dans 99,995\,\% des cas. À ce taux, le générateur produit donc en boucle quasi continue plutôt que d'approximer un vrai processus de Poisson. Ce comportement est accepté comme limitation documentée de la baseline : une implémentation précise à haute fréquence (via \texttt{LockSupport.parkNanos()}) consommerait un cœur CPU en continu pour le seul rythme des arrivées, ce qui fausserait les mesures de charge du système sous test. Le \textit{seed} du générateur aléatoire est fixé à 42, ce qui garantit le déterminisme du jeu de commandes entre deux exécutions — condition nécessaire pour que les tests de régression soient reproductibles.
 
 \textbf{Routage et propagation du signal d'arrêt : MatchingWorker.}
 
@@ -351,7 +351,7 @@ private String toCsvLine(Trade trade) {
 }
 \end{lstlisting}
 
-Chaque trade est écrit puis immédiatement "flushé" (\texttt{flush()} après chaque ligne), conformément à l'exigence de durabilité des NFR : en cas d'arrêt brutal du processus, les trades déjà traités ne sont pas perdus dans un buffer. \texttt{Locale.US} est passé explicitement à \texttt{String.format()} pour forcer le point comme séparateur décimal indépendamment de la locale système — sans quoi un environnement francophone produirait \texttt{108,63} au lieu de \texttt{108.63}, créant une colonne fantôme dans le CSV. La fermeture du \texttt{Writer} est déléguée à l'appelant via \texttt{try-with-resources} dans \texttt{Main}.
+Chaque trade est écrit puis immédiatement "flushé" (\texttt{flush()} après chaque ligne), conformément à l'exigence de durabilité des NFR : en cas d'arrêt brutal du processus, les trades déjà traités ne sont pas perdus dans un buffer. \texttt{Locale.US} est passé explicitement à \texttt{String.format()} pour forcer le point comme séparateur décimal indépendamment de la locale système, sans quoi un environnement francophone produirait \texttt{108,63} au lieu de \texttt{108.63}, créant une colonne fantôme dans le CSV. La fermeture du \texttt{Writer} est déléguée à l'appelant via \texttt{try-with-resources} dans \texttt{Main}.
 
 \textbf{Assemblage du pipeline : Main.}
 
@@ -413,7 +413,7 @@ public class MatchingEngineBenchmark { ... }
 \texttt{SampleTime} est privilégié à \texttt{AverageTime} car il permet de voir les percentiles \texttt{P50}, \texttt{P90}, \texttt{P99}, \texttt{P99.9}, \texttt{P99.99}, \texttt{P99.999}, \texttt{P99.9999} et \texttt{P100} qui permettent d'éviter les problèmes de latence masqués par la moyenne comme vu dans l'état de l'art. Cinq itérations de \textit{warmup} d'une seconde laissent au compilateur le temps aux méthodes du \textit{hot path} (\texttt{process()}, \texttt{match()}, \texttt{bestCounterparty()}) d'être optimisées par le JIT avant les mesures. Dix itérations de mesure d'une seconde constituent les mesures de notre benchmark.
 
 L'annotation \texttt{@Fork()} permet de lancer plusieurs JVM pour mitiguer les biais de la JVM (variation des décisions JIT) en faisant tourner successivement les mesures dans des JVMs distinctes et en moyennant les résultats pour limiter les impacts des aléas de la JVM sur les mesures. 
-Le choix de \texttt{@Fork(1)} permet d'isoler les biais de la JVM (variation des décisions JIT, état partagé du garbage collector) mais ne les amortit pas. Cela permet cela-dit d'obtenir une vitesse d'exécution des mesures. Il est envisagé de lancer plusieurs JVM pour les mesures comparatives finales (par exemple lancer cinq JVM en parallèle).
+Le choix de \texttt{@Fork(1)} permet d'isoler les biais de la JVM (variation des décisions JIT, état partagé du garbage collector) mais ne les amortit pas. Cela permet cela dit d'obtenir une vitesse d'exécution des mesures. Il est envisagé de lancer plusieurs JVM pour les mesures comparatives finales (par exemple lancer cinq JVM en parallèle).
 
 \textbf{Trois scénarios pour trois profils de latence.} 
 
@@ -421,7 +421,7 @@ Nous avons choisi de distinguer trois scénarios distincts :
 
 \begin{itemize}
     \item \texttt{restingOrder} : le carnet est vide et l'ordre entrant ne trouve jamais de correspondance mais est simplement enregistré. On mesure, ici, le coût d'une insertion suivi d'une tentative de match avortée. 
-    \item \texttt{fullMatch} : un \textit{maker} de quantité identitque est préparé dans le \texttt{@Setup}, le \textit{taker} est mis en correspondance avec une contrepartie exactement une fois. À la fin d'une itération, un \texttt{Trade} est produit et les deux \texttt{Order} sont retirés du carnet. 
+    \item \texttt{fullMatch} : un \textit{maker} de quantité identique est préparé dans le \texttt{@Setup}, le \textit{taker} est mis en correspondance avec une contrepartie exactement une fois. À la fin d'une itération, un \texttt{Trade} est produit et les deux \texttt{Order} sont retirés du carnet. 
     \item \texttt{partialMatch} : la quantité du taker excède celle du maker. Le \textit{maker} est totalement consommé et retiré tandis que le \textit{taker} est partiellement rempli.
 \end{itemize}
 

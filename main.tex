@@ -17,6 +17,9 @@
 \usepackage{amsmath}
 \usepackage{booktabs}
 \usepackage{siunitx}
+\usepackage{hyperref}
+
+\hypersetup{pdftitle={Alignement de l'architecture logicielle sur les contraintes matérielles},pdfauthor={Victorien GBAGUIDI}}
 
 % Définition du style pour les commandes bash
 \lstset{
@@ -92,8 +95,8 @@
 
 % Thanks
 \phantomsection\relax
-\addcontentsline{toc}{section}{Thanks}
-%\input{sections/thanks}
+\addcontentsline{toc}{section}{Remerciements}
+\input{sections/thanks}
 \newpage
 
 % Acronyms
@@ -131,7 +134,9 @@
 \input{sections/memoire_developpement/conclusion.tex}
 
 % Bibliography
-\addcontentsline{toc}{section}{Bibliography}
-\include{sections/bibliography.tex}
+\clearpage
+\phantomsection
+\addcontentsline{toc}{section}{Bibliographie}
+\input{sections/bibliography.tex}
 
 \end{document}
